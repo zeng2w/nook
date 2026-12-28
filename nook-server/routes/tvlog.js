@@ -18,7 +18,7 @@ const getActivityTimeZone = (value) => {
 // @desc    获取用户的追剧热力图数据
 router.get('/', async (req, res, next) => {
   try {
-    const filter = { userId: req.user.id };
+    const filter = { userId: req.user.id, count: { $gt: 0 } };
     const page = await findPage(TvLog, filter, {
       query: req.query,
       defaultLimit: 100,
