@@ -523,8 +523,9 @@ const progressQueue = createProgressQueue({
     const response = await updateShowProgressApi(id, {
       ...correction,
       watchedEpisodes: target,
-      status: calcStatus(target, model.airedEpisodes, model.totalEpisodes),
-      date: new Date()
+      status: calcStatus(target, model.airedEpisodes, model.totalEpisodes, model.trackingStarted),
+      date: new Date().toISOString(),
+      timeZone: getCurrentTimeZone()
     });
     return response.data.show;
   },
@@ -544,8 +545,10 @@ const progressQueue = createProgressQueue({
     const overrides = { watchedEpisodes: target, status: calcStatus(target, saved.airedEpisodes, saved.totalEpisodes, saved.trackingStarted) };
     Object.assign(progressModels[id], saved, overrides);
     patchShowCollections(saved, overrides);
+    window.dispatchEvent(new CustomEvent('nook:tv-activity-changed'));
   }
 });
+
 const setProgress = (show, target, correction) => {
   if (show.status === 'dropped' || !Number.isSafeInteger(target) || target < 0) return;
   const total = correction?.totalEpisodes ?? show.totalEpisodes;

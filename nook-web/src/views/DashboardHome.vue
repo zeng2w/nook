@@ -73,7 +73,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, onMounted, onUnmounted } from 'vue';
 import { updateTheme } from '@/store';
 import { fetchShowStatsApi, fetchTvActivityApi } from '@/api/shows';
 import { getApiErrorMessage } from '@/api/errors';
@@ -82,7 +82,8 @@ import { getCurrentTimeZone } from '@/utils/dateUtils';
 
 import TvStatsOverview from '@/components/home/TvStatsOverview.vue';
 import TvHeatmap from '@/components/home/TvHeatmap.vue';
-const historyData = ref({}); 
+
+const historyData = ref({});
 const isLoading = ref(true);
 const loadError = ref('');
 const showCount = ref(0);
@@ -90,53 +91,93 @@ const statusCounts = ref({ watching: 0, watched: 0, wish: 0, dropped: 0 });
 const progressStats = ref({ watched: 0, total: 0, lag: 0, percent: 0 });
 const heatmapYearMode = ref('rolling');
 
-// ★ 优化：自动往前填充过去 5 年的年份选项
+let dashboardRequestId = 0;
+let lastSilentRefreshAt = 0;
+const FOCUS_REFRESH_COOLDOWN_MS = 3000;
+
 const availableYears = computed(() => {
   const years = new Set();
   const currentYear = new Date().getFullYear();
-  
-  // 强制灌入最近的 5 个年份作为基础选项
+
   for (let y = currentYear; y >= currentYear - 5; y--) {
     years.add(y);
   }
 
-  // 如果历史数据里有更早的，也自动加进来
   if (historyData.value) {
     Object.keys(historyData.value).forEach(dateStr => {
       const year = parseInt(dateStr.substring(0, 4), 10);
       if (!isNaN(year)) years.add(year);
     });
   }
-  
+
   return Array.from(years).sort((a, b) => b - a);
 });
 
-const loadDashboard = async () => {
+const loadDashboard = async (options = {}) => {
   if (!getAuthUserId()) return;
-  isLoading.value = true;
-  loadError.value = '';
+  const silent = Boolean(options?.silent);
+  const requestId = ++dashboardRequestId;
+
+  if (!silent) {
+    isLoading.value = true;
+    loadError.value = '';
+  }
+
   try {
     const [statsResponse, activityResponse] = await Promise.all([
       fetchShowStatsApi(),
       fetchTvActivityApi(getCurrentTimeZone())
     ]);
+    if (requestId !== dashboardRequestId) return;
+
     showCount.value = statsResponse.data.showCount;
     statusCounts.value = statsResponse.data.statusCounts;
     progressStats.value = statsResponse.data.progressStats;
     historyData.value = Object.fromEntries(
-      activityResponse.data.map(item => [item.date, item.count])
+      (activityResponse.data || [])
+        .filter(item => Number(item.count) > 0)
+        .map(item => [item.date, Number(item.count)])
     );
+    loadError.value = '';
   } catch (err) {
+    if (requestId !== dashboardRequestId) return;
     console.error('Dashboard load failed:', err);
-    loadError.value = getApiErrorMessage(err, 'Dashboard 数据加载失败');
+    if (!silent) {
+      loadError.value = getApiErrorMessage(err, 'Dashboard 数据加载失败');
+    }
   } finally {
-    isLoading.value = false;
+    if (!silent && requestId === dashboardRequestId) {
+      isLoading.value = false;
+    }
   }
 };
 
+// 收到 TvTrackerView 异步 flush 保存完成信号后立即静默刷新
+const handleActivityChanged = () => {
+  lastSilentRefreshAt = Date.now();
+  loadDashboard({ silent: true });
+};
+
+// 从 Obsidian 或其他窗口切回 Dashboard 时自动静默同步热力图
+const handleFocusRefresh = () => {
+  if (document.visibilityState !== 'visible') return;
+  if (Date.now() - lastSilentRefreshAt < FOCUS_REFRESH_COOLDOWN_MS) return;
+  lastSilentRefreshAt = Date.now();
+  loadDashboard({ silent: true });
+};
+
 onMounted(() => {
-  updateTheme('#f5f7fa'); // 换一个更加素雅干净的底色
+  updateTheme('#f5f7fa');
   loadDashboard();
+  window.addEventListener('nook:tv-activity-changed', handleActivityChanged);
+  window.addEventListener('focus', handleFocusRefresh);
+  document.addEventListener('visibilitychange', handleFocusRefresh);
+});
+
+onUnmounted(() => {
+  window.removeEventListener('nook:tv-activity-changed', handleActivityChanged);
+  window.removeEventListener('focus', handleFocusRefresh);
+  document.removeEventListener('visibilitychange', handleFocusRefresh);
 });
 </script>
 

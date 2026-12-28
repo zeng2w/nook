@@ -138,6 +138,49 @@ const getTmdbDuplicateKey = show => (
   `tmdb:${String(show.tmdbId)}:season:${normalizeSeasonNumber(show.seasonNumber) || 'all'}`
 );
 
+const getTimeZoneOffsetMs = (date, timeZone) => {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit'
+  }).formatToParts(date);
+  const get = type => Number(parts.find(p => p.type === type)?.value || 0);
+  const asUtc = Date.UTC(
+    get('year'),
+    get('month') - 1,
+    get('day'),
+    get('hour'),
+    get('minute'),
+    get('second')
+  );
+  return asUtc - Math.floor(date.getTime() / 1000) * 1000;
+};
+
+const getLocalDayRange = (dateInput, timeZone = 'UTC') => {
+  const target = dateInput instanceof Date && !Number.isNaN(dateInput.getTime())
+    ? dateInput
+    : new Date();
+  const safeTz = isValidTimeZone(timeZone) ? timeZone.trim() : 'UTC';
+  const ymd = getCalendarDateKeyInTimeZone(target, safeTz);
+  const [y, m, d] = ymd.split('-').map(Number);
+
+  // 两遍收敛，兼容夏令时切换日
+  const startGuess = new Date(Date.UTC(y, m - 1, d, 0, 0, 0, 0));
+  let startMs = startGuess.getTime() - getTimeZoneOffsetMs(startGuess, safeTz);
+  startMs = startGuess.getTime() - getTimeZoneOffsetMs(new Date(startMs), safeTz);
+
+  const nextGuess = new Date(Date.UTC(y, m - 1, d + 1, 0, 0, 0, 0));
+  let nextMs = nextGuess.getTime() - getTimeZoneOffsetMs(nextGuess, safeTz);
+  nextMs = nextGuess.getTime() - getTimeZoneOffsetMs(new Date(nextMs), safeTz);
+
+  return { start: new Date(startMs), end: new Date(nextMs - 1), ymd };
+};
+
 // ==========================================
 // 1. 获取剧集列表
 // ==========================================
@@ -320,11 +363,15 @@ router.post('/', async (req, res, next) => {
   }
 });
 
-// 在同一个 MongoDB 事务中更新观看进度并写入活动日志。
-// 目标进度是幂等的：客户端重试相同请求时不会重复产生 TvLog。
+// 在同一个 MongoDB 事务中更新观看进度并同步活动日志：
+// 进度增加 -> 新增正数 TvLog；进度回退 -> 扣减/删除同一自然日内最新的正数 TvLog，不再写入负数脏记录。
 router.patch('/:id/progress', validateObjectIdParam(), async (req, res, next) => {
   const watchedEpisodes = Number(req.body?.watchedEpisodes);
-  const date = req.body?.date;
+  const rawDate = req.body?.date;
+  const parsedDate = rawDate ? new Date(rawDate) : new Date();
+  const logDate = Number.isNaN(parsedDate.getTime()) ? new Date() : parsedDate;
+  const timeZone = isValidTimeZone(req.body?.timeZone) ? req.body.timeZone.trim() : 'UTC';
+
   const correctingTotal = Object.hasOwn(req.body || {}, 'totalEpisodes');
   const totalEpisodes = Number(req.body?.totalEpisodes);
   if (correctingTotal && (!Number.isSafeInteger(totalEpisodes) || totalEpisodes < Math.max(1, watchedEpisodes))) {
@@ -341,6 +388,7 @@ router.patch('/:id/progress', validateObjectIdParam(), async (req, res, next) =>
   const session = await mongoose.startSession();
   let updatedShow;
   let loggedDelta = 0;
+  let undoneCount = 0;
 
   try {
     await session.withTransaction(async () => {
@@ -366,32 +414,58 @@ router.patch('/:id/progress', validateObjectIdParam(), async (req, res, next) =>
         show.totalEpisodes = totalEpisodes;
         show.totalEpisodesLocked = true;
       }
+
       loggedDelta = watchedEpisodes - show.watchedEpisodes;
       show.watchedEpisodes = watchedEpisodes;
       applyDerivedShowStatus(show);
       show.updatedAt = Date.now();
       await show.save({ session });
 
-      if (loggedDelta !== 0) {
+      if (loggedDelta > 0) {
         await TvLog.create([{
           userId: req.user.id,
           showId: show._id,
           showTitle: show.title,
           count: loggedDelta,
-          date: date || Date.now()
+          date: logDate
         }], { session });
+      } else if (loggedDelta < 0) {
+        const { start, end } = getLocalDayRange(logDate, timeZone);
+        const todayLogs = await TvLog.find({
+          userId: req.user.id,
+          showId: show._id,
+          count: { $gt: 0 },
+          date: { $gte: start, $lte: end }
+        }).sort({ date: -1, _id: -1 }).session(session);
+
+        let toUndo = Math.abs(loggedDelta);
+        for (const log of todayLogs) {
+          if (toUndo <= 0) break;
+          const curCount = Number(log.count) || 1;
+          if (curCount <= toUndo) {
+            toUndo -= curCount;
+            undoneCount += curCount;
+            await TvLog.deleteOne({ _id: log._id }, { session });
+          } else {
+            log.count = curCount - toUndo;
+            undoneCount += toUndo;
+            toUndo = 0;
+            await log.save({ session });
+          }
+        }
       }
 
       updatedShow = show;
     });
 
-    res.json({ show: updatedShow, loggedDelta });
+    res.json({ show: updatedShow, loggedDelta, undoneCount });
   } catch (err) {
     next(err);
   } finally {
     await session.endSession();
   }
 });
+
 
 // ==========================================
 // 3. 更新剧集 (进度/状态)

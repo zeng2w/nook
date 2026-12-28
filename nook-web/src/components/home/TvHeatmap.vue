@@ -121,7 +121,7 @@ const getMonthLabelForWeek = (week) => {
 };
 
 const getLevelClass = (count) => {
-  if (count === 0) return 'l-0';
+  if (count <= 0) return 'l-0';
   if (count <= 3) return 'l-1';
   if (count <= 9) return 'l-2';
   if (count <= 15) return 'l-3';
@@ -129,9 +129,10 @@ const getLevelClass = (count) => {
 };
 
 const formatTooltip = (day) => {
-  if (day.count === 0) return `${day.dateStr} 无记录`;
+  if (day.count <= 0) return `${day.dateStr} 无记录`;
   return `${day.dateStr} 观看了 ${day.count} 集`;
 };
+
 </script>
 
 <style scoped>
